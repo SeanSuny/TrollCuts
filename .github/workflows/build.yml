@@ -1,0 +1,97 @@
+name: Build TrollCuts .tipa
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - '.github/**'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcode-select -p
+
+      - name: Install ldid
+        run: brew install ldid
+
+      - name: Read app version
+        run: |
+          VERSION=$(grep -m1 'MARKETING_VERSION =' "$GITHUB_WORKSPACE/TrollCuts.xcodeproj/project.pbxproj" | sed -E 's/.*= ([^;]+);.*/\1/')
+          test -n "$VERSION" || { echo "MARKETING_VERSION not found"; exit 1; }
+          echo "APP_VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "App version: $VERSION"
+
+      - name: Build .app
+        run: |
+          xcodebuild \
+            -project "$GITHUB_WORKSPACE/TrollCuts.xcodeproj" \
+            -scheme TrollCuts \
+            -configuration Release \
+            -derivedDataPath "$GITHUB_WORKSPACE/build/DerivedData" \
+            -destination 'generic/platform=iOS' \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package .tipa
+        run: |
+          APP="$GITHUB_WORKSPACE/build/DerivedData/Build/Products/Release-iphoneos/TrollCuts.app"
+          test -d "$APP"
+          rm -rf "$GITHUB_WORKSPACE/Payload"
+          mkdir -p "$GITHUB_WORKSPACE/Payload"
+          cp -r "$APP" "$GITHUB_WORKSPACE/Payload/TrollCuts.app"
+
+          # CODE_SIGNING_ALLOWED=NO 时通常无签名；有则移除
+          if codesign -dv "$GITHUB_WORKSPACE/Payload/TrollCuts.app" 2>/dev/null; then
+            codesign --force --remove-signature "$GITHUB_WORKSPACE/Payload/TrollCuts.app" 2>/dev/null || true
+          fi
+          rm -rf "$GITHUB_WORKSPACE/Payload/TrollCuts.app/_CodeSignature"
+          rm -f "$GITHUB_WORKSPACE/Payload/TrollCuts.app/embedded.mobileprovision"
+
+          ldid -S"$GITHUB_WORKSPACE/entitlements.plist" "$GITHUB_WORKSPACE/Payload/TrollCuts.app/TrollCuts"
+          cd "$GITHUB_WORKSPACE"
+          TIPA="TrollCuts-v${APP_VERSION}.tipa"
+          zip -qr "$TIPA" Payload
+
+      - name: Verify artifact
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          TIPA="TrollCuts-v${APP_VERSION}.tipa"
+          ls -lh "$TIPA"
+          unzip -l "$TIPA" | head -20
+
+      - name: Upload .tipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: TrollCuts-v${{ env.APP_VERSION }}-tipa
+          path: ${{ github.workspace }}/TrollCuts-v${{ env.APP_VERSION }}.tipa
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.APP_VERSION }}
+          name: TrollCuts v${{ env.APP_VERSION }}
+          body: |
+            版本 v${{ env.APP_VERSION }}
+
+            中文精简版 TrollCuts，包含两个快捷指令动作：
+            - 锁定屏幕
+            - 重启设备
+
+            要求：iOS 16.0+，已安装巨魔（TrollStore）。
+            安装：下载下方 .tipa，用巨魔打开并安装。
+          files: ${{ github.workspace }}/TrollCuts-v${{ env.APP_VERSION }}.tipa
+          fail_on_unmatched_files: true
